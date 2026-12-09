@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
 import { calculateColumnWidths } from "../lib/columnWidth";
 import type { CellValue, ColumnWidthMap, Range, SheetMeta } from "../types/sheet";
 import { DEFAULT_META } from "../types/sheet";
@@ -8,10 +8,12 @@ export function useSheet() {
   const [rows, setRowsState] = useState<CellValue[][]>([]);
   const [meta, setMetaState] = useState<SheetMeta>(DEFAULT_META);
   const [colWidths, setColWidths] = useState<ColumnWidthMap>({});
+  const revision = useRef(Symbol());
 
   const columnCount = useMemo(() => getColumnCount(rows), [rows]);
 
   function setRows(nextRows: CellValue[][], dirty = true): void {
+    revision.current = Symbol();
     setRowsState(cloneRows(nextRows));
     if (dirty) {
       setMetaState((current) => ({ ...current, dirty: true }));
@@ -19,10 +21,16 @@ export function useSheet() {
   }
 
   function setMeta(nextMeta: Partial<SheetMeta>): void {
+    revision.current = Symbol();
+    setMetaState((current) => ({ ...current, ...nextMeta }));
+  }
+
+  function applySavedMeta(nextMeta: Partial<SheetMeta>): void {
     setMetaState((current) => ({ ...current, ...nextMeta }));
   }
 
   function loadData(nextRows: CellValue[][], nextMeta: Partial<SheetMeta>): void {
+    revision.current = Symbol();
     const cloned = cloneRows(nextRows);
     setRowsState(cloned);
     setMetaState({ ...DEFAULT_META, ...nextMeta, dirty: false });
@@ -30,6 +38,7 @@ export function useSheet() {
   }
 
   function updateCell(rowIndex: number, colIndex: number, value: CellValue): void {
+    revision.current = Symbol();
     setRowsState((currentRows) => {
       if (rowIndex >= currentRows.length && value === "") {
         return currentRows;
@@ -139,7 +148,9 @@ export function useSheet() {
     nextRows: CellValue[][],
     nextMeta: SheetMeta,
     nextColWidths: ColumnWidthMap,
+    nextRevision: symbol,
   ): void {
+    revision.current = nextRevision;
     setRowsState(cloneRows(nextRows));
     setMetaState({ ...nextMeta });
     setColWidths({ ...nextColWidths });
@@ -222,6 +233,8 @@ export function useSheet() {
     columnCount,
     setRows,
     setMeta,
+    applySavedMeta,
+    getRevision: () => revision.current,
     loadData,
     updateCell,
     replaceRows,

@@ -5,6 +5,7 @@ import type { Encoding, Newline } from "../types/sheet";
 type SettingsModalProps = {
   open: boolean;
   encoding: Encoding;
+  desktopEncoding: boolean;
   newline: Newline;
   zebra: boolean;
   headerHighlight: boolean;
@@ -26,6 +27,7 @@ type SettingsModalProps = {
 export function SettingsModal({
   open,
   encoding,
+  desktopEncoding,
   newline,
   zebra,
   headerHighlight,
@@ -81,9 +83,13 @@ export function SettingsModal({
             >
               <option value="utf-8">UTF-8</option>
               <option value="utf-8-bom">UTF-8 BOM</option>
-              <option value="cp932">Shift_JIS</option>
-              <option value="euc-jp">EUC-JP</option>
-              <option value="latin-1">Latin-1</option>
+              {desktopEncoding && (
+                <>
+                  <option value="cp932">Shift_JIS</option>
+                  <option value="euc-jp">EUC-JP</option>
+                  <option value="latin-1">Latin-1</option>
+                </>
+              )}
             </select>
           </label>
           <label>

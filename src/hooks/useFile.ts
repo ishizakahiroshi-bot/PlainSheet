@@ -6,24 +6,32 @@ import {
   detectNewline,
   parseCsvStream,
   STREAM_PARSE_THRESHOLD,
-  streamFileText,
 } from "../lib/csv";
+import {
+  browserTextEncoding,
+  decodeBrowserText,
+  encodeBrowserText,
+  streamBrowserText,
+  UnsupportedBrowserEncoding,
+} from "../lib/browserEncoding";
 import { parseTableText, serializeTableText, type SerializeOptions } from "../lib/formats";
 import { t } from "../lib/i18n";
 import type { CellValue, Delimiter, FileFormat, SheetMeta } from "../types/sheet";
 
+type FileDocument = {
+  id: string;
+  revision: symbol;
+  rows: CellValue[][];
+  meta: SheetMeta;
+};
+
+type AdoptLoadedFile = (rows: CellValue[][], meta: Partial<SheetMeta>, handle?: FsFileHandle) => void;
+
 type UseFileOptions = {
-  // Used only when a brand-new sheet is loaded (open / drop / sample / new).
-  // The callback owner is expected to reset history and selection alongside
-  // replacing rows. Do not invoke this for save-completed metadata patches —
-  // use updateMeta for that instead, otherwise every Ctrl+S wipes undo,
-  // resets selection, and refits column widths.
-  loadData: (rows: CellValue[][], meta: Partial<SheetMeta>) => void;
-  updateMeta: (meta: Partial<SheetMeta>) => void;
-  getRows: () => CellValue[][];
-  getMeta: () => SheetMeta;
+  loadData: (rows: CellValue[][], meta: Partial<SheetMeta>) => string;
+  getDocument: () => FileDocument;
+  applySave: (document: FileDocument, meta: Partial<SheetMeta>) => boolean;
   onToast: (message: string) => void;
-  confirmDiscard: () => boolean;
   /** Called when a filesystem path is opened/saved (Tauri recent-files list). */
   onRecentPath?: (path: string) => void;
 };
@@ -36,28 +44,27 @@ type FileDropPayload =
 
 export function useFile({
   loadData,
-  updateMeta,
-  getRows,
-  getMeta,
+  getDocument,
+  applySave,
   onToast,
-  confirmDiscard,
   onRecentPath,
 }: UseFileOptions) {
-  // Browser-only: handle returned by File System Access open/save pickers.
-  const fileHandleRef = useRef<FsFileHandle | null>(null);
+  const handles = useRef(new Map<string, FsFileHandle>());
+  const saving = useRef(new Set<string>());
   const loadGenerationRef = useRef(0);
-  const loadPathRef = useRef<(path: string) => Promise<void>>(async () => undefined);
-  const getMetaRef = useRef(getMeta);
-  const confirmDiscardRef = useRef(confirmDiscard);
-  const onToastRef = useRef(onToast);
+  const loadDataRef = useRef(loadData);
   const onRecentPathRef = useRef(onRecentPath);
-  getMetaRef.current = getMeta;
-  confirmDiscardRef.current = confirmDiscard;
-  onToastRef.current = onToast;
+  loadDataRef.current = loadData;
   onRecentPathRef.current = onRecentPath;
 
-  const resetSaveTarget = useCallback(() => {
-    fileHandleRef.current = null;
+  const forgetDocument = useCallback((id: string) => {
+    handles.current.delete(id);
+  }, []);
+  const adoptLoadedFile = useCallback((rows: CellValue[][], meta: Partial<SheetMeta>, handle?: FsFileHandle) => {
+    const id = loadDataRef.current(rows, meta);
+    if (handle) {
+      handles.current.set(id, handle);
+    }
   }, []);
 
   const loadPath = useCallback(
@@ -75,7 +82,7 @@ export function useFile({
         const delimiter = detectDelimiter(content);
         const newline = detectNewline(content);
         const rows = parseTableText(content, format, delimiter);
-        loadData(rows, {
+        adoptLoadedFile(rows, {
           filePath: path,
           fileName: fileNameFromPath(path),
           encoding: normalizeEncoding(encoding),
@@ -83,7 +90,7 @@ export function useFile({
           delimiter,
           format,
         });
-        onRecentPath?.(path);
+        onRecentPathRef.current?.(path);
         onToast(t("toastLoaded"));
       } catch {
         if (generation !== loadGenerationRef.current) {
@@ -92,19 +99,13 @@ export function useFile({
         onToast(t("toastLoadFailed"));
       }
     },
-    [loadData, onToast, onRecentPath],
+    [adoptLoadedFile, onToast],
   );
-  loadPathRef.current = loadPath;
 
   const openFile = useCallback(async () => {
     try {
-      if (getMeta().dirty && !confirmDiscard()) {
-        return;
-      }
       if (!isTauriRuntime()) {
-        await openBrowserFile(loadData, onToast, (handle) => {
-          fileHandleRef.current = handle;
-        });
+        await openBrowserFile(adoptLoadedFile, onToast);
         return;
       }
       const path = await invoke<string | null>("open_file_dialog");
@@ -114,13 +115,35 @@ export function useFile({
     } catch {
       onToast(t("toastLoadFailed"));
     }
-  }, [confirmDiscard, getMeta, loadData, loadPath, onToast]);
+  }, [adoptLoadedFile, loadPath, onToast]);
 
-  const saveAs = useCallback(async () => {
+  const save = useCallback(async (chooseTarget: boolean) => {
+    const source = getDocument();
+    const { id, rows, meta } = source;
+    if (saving.current.has(id)) {
+      onToast(t("toastSaveInProgress"));
+      return;
+    }
+    saving.current.add(id);
+    const serialize = (format: FileFormat, delimiter: Delimiter) =>
+      serializeTableText(rows, format, delimiter, meta.newline, serializeOptions(meta));
+    const defaultName = meta.fileName ?? "untitled.csv";
+    const targetOptions = (name: string) => {
+      const format = formatFromPath(name);
+      const delimiter = format === meta.format ? meta.delimiter : delimiterFromFormat(format);
+      return { format, delimiter };
+    };
     try {
-      const currentMeta = getMeta();
-      const defaultName = currentMeta.fileName ?? "untitled.csv";
       if (!isTauriRuntime()) {
+        const existingHandle = !chooseTarget ? handles.current.get(id) : undefined;
+        if (existingHandle && await hasWritePermission(existingHandle)) {
+          const content = encodeBrowserText(serialize(meta.format ?? "csv", meta.delimiter), meta.encoding);
+          await writeFileHandle(existingHandle, content);
+          applySave(source, { dirty: false });
+          onToast(t("toastSaved"));
+          return;
+        }
+
         const fsWindow = fsAccessWindow();
         if (fsWindow?.showSaveFilePicker) {
           let handle: FsFileHandle;
@@ -129,160 +152,75 @@ export function useFile({
               suggestedName: defaultName,
               types: saveFilePickerTypes(),
             });
-          } catch {
-            return;
+          } catch (error) {
+            if (isPickerCancelled(error)) {
+              return;
+            }
+            throw error;
           }
-          const format = formatFromPath(handle.name);
-          const delimiter =
-            format === currentMeta.format ? currentMeta.delimiter : delimiterFromFormat(format);
-          const content = serializeTableText(
-            getRows(),
-            format,
-            delimiter,
-            currentMeta.newline,
-            serializeOptions(currentMeta),
-          );
+          const { format, delimiter } = targetOptions(handle.name);
+          const content = encodeBrowserText(serialize(format, delimiter), meta.encoding);
           await writeFileHandle(handle, content);
-          fileHandleRef.current = handle;
-          updateMeta({
+          if (applySave(source, {
             fileName: handle.name,
             delimiter,
             dirty: false,
             format,
-          });
+          })) {
+            handles.current.set(id, handle);
+          }
           onToast(t("toastSaved"));
           return;
         }
-        const fileName = window.prompt("Save as", defaultName);
+        const fileName = chooseTarget ? window.prompt(t("saveAs"), defaultName) : defaultName;
         if (!fileName) {
           return;
         }
-        const format = formatFromPath(fileName);
-        const delimiter =
-          format === currentMeta.format ? currentMeta.delimiter : delimiterFromFormat(format);
-        const content = serializeTableText(
-          getRows(),
-          format,
-          delimiter,
-          currentMeta.newline,
-          serializeOptions(currentMeta),
-        );
+        const { format, delimiter } = chooseTarget
+          ? targetOptions(fileName)
+          : { format: meta.format ?? "csv", delimiter: meta.delimiter };
+        const content = encodeBrowserText(serialize(format, delimiter), meta.encoding);
         downloadText(content, fileName);
-        updateMeta({
-          fileName,
-          delimiter,
-          dirty: false,
-          format,
-        });
+        if (applySave(source, chooseTarget ? { fileName, delimiter, dirty: false, format } : { dirty: false })) {
+          handles.current.delete(id);
+        }
         onToast(t("toastDownloadStarted"));
         return;
       }
-      const path = await invoke<string | null>("save_file_dialog", { defaultName });
+      const useCurrentPath = !chooseTarget && !!meta.filePath;
+      const path = useCurrentPath
+        ? meta.filePath
+        : await invoke<string | null>("save_file_dialog", { defaultName });
       if (!path) {
         return;
       }
-      const format = formatFromPath(path);
-      const delimiter = format === currentMeta.format ? currentMeta.delimiter : delimiterFromFormat(format);
-      const encoding = encodingForFormat(format, currentMeta.encoding);
-      const content = serializeTableText(
-        getRows(),
-        format,
-        delimiter,
-        currentMeta.newline,
-        serializeOptions(currentMeta),
-      );
+      const { format, delimiter } = useCurrentPath
+        ? { format: meta.format ?? "csv", delimiter: meta.delimiter }
+        : targetOptions(path);
+      const encoding = encodingForFormat(format, meta.encoding);
+      const content = serialize(format, delimiter);
       await invoke("write_file", { path, content, encoding });
-      updateMeta({
-        filePath: path,
-        fileName: fileNameFromPath(path),
-        delimiter,
-        encoding,
-        dirty: false,
-        format,
-      });
-      onRecentPath?.(path);
+      applySave(source, useCurrentPath
+        ? { encoding, dirty: false }
+        : { filePath: path, fileName: fileNameFromPath(path), delimiter, encoding, dirty: false, format });
+      onRecentPathRef.current?.(path);
       onToast(t("toastSaved"));
     } catch (error) {
       onToast(saveErrorMessage(error));
+    } finally {
+      saving.current.delete(id);
     }
-  }, [getMeta, getRows, updateMeta, onToast, onRecentPath]);
-
-  const saveFile = useCallback(async () => {
-    try {
-      const currentMeta = getMeta();
-      if (!isTauriRuntime()) {
-        const content = serializeTableText(
-          getRows(),
-          currentMeta.format ?? "csv",
-          currentMeta.delimiter,
-          currentMeta.newline,
-          serializeOptions(currentMeta),
-        );
-        const handle = fileHandleRef.current;
-        if (handle && handle.name === currentMeta.fileName) {
-          if (typeof handle.queryPermission === "function") {
-            let permission = await handle.queryPermission({ mode: "readwrite" });
-            if (permission !== "granted" && typeof handle.requestPermission === "function") {
-              permission = await handle.requestPermission({ mode: "readwrite" });
-            }
-            if (permission !== "granted") {
-              await saveAs();
-              return;
-            }
-          }
-          await writeFileHandle(handle, content);
-          updateMeta({ dirty: false });
-          onToast(t("toastSaved"));
-          return;
-        }
-        if (fsAccessWindow()?.showSaveFilePicker) {
-          await saveAs();
-          return;
-        }
-        downloadText(content, currentMeta.fileName ?? "untitled.csv");
-        updateMeta({ dirty: false });
-        onToast(t("toastDownloadStarted"));
-        return;
-      }
-      if (!currentMeta.filePath) {
-        await saveAs();
-        return;
-      }
-      const format = currentMeta.format ?? "csv";
-      const encoding = encodingForFormat(format, currentMeta.encoding);
-      const content = serializeTableText(
-        getRows(),
-        format,
-        currentMeta.delimiter,
-        currentMeta.newline,
-        serializeOptions(currentMeta),
-      );
-      await invoke("write_file", {
-        path: currentMeta.filePath,
-        content,
-        encoding,
-      });
-      updateMeta({ encoding, dirty: false });
-      onRecentPath?.(currentMeta.filePath);
-      onToast(t("toastSaved"));
-    } catch (error) {
-      onToast(saveErrorMessage(error));
-    }
-  }, [getMeta, getRows, updateMeta, onToast, saveAs, onRecentPath]);
+  }, [getDocument, applySave, onToast]);
 
   const loadSample = useCallback(async () => {
     try {
-      if (getMeta().dirty && !confirmDiscard()) {
-        return;
-      }
       const response = await fetch(`${import.meta.env.BASE_URL}sample.csv`);
       if (!response.ok) {
         throw new Error("sample file is unavailable");
       }
       const content = await response.text();
       const rows = parseTableText(content, "csv", ",");
-      resetSaveTarget();
-      loadData(rows, {
+      adoptLoadedFile(rows, {
         fileName: "sample.csv",
         delimiter: ",",
         newline: detectNewline(content),
@@ -293,7 +231,7 @@ export function useFile({
     } catch {
       onToast(t("toastLoadFailed"));
     }
-  }, [confirmDiscard, getMeta, loadData, onToast, resetSaveTarget]);
+  }, [adoptLoadedFile, onToast]);
 
   useEffect(() => {
     if (!isTauriRuntime()) {
@@ -302,15 +240,9 @@ export function useFile({
       };
       const handleDrop = (event: DragEvent) => {
         event.preventDefault();
-        if (getMetaRef.current().dirty && !confirmDiscardRef.current()) {
-          return;
-        }
         const file = event.dataTransfer?.files[0];
         if (file) {
-          // D&D has no writable handle — next Save will pick a location.
-          void loadBrowserFile(file, loadData, onToastRef.current, () => {
-            fileHandleRef.current = null;
-          });
+          void loadBrowserFile(file, adoptLoadedFile, onToast);
         }
       };
       window.addEventListener("dragover", handleDragOver);
@@ -328,10 +260,7 @@ export function useFile({
       if (!path) {
         return;
       }
-      if (getMetaRef.current().dirty && !confirmDiscardRef.current()) {
-        return;
-      }
-      void loadPathRef.current(path);
+      void loadPath(path);
     })
       .then((handler) => {
         if (cancelled) {
@@ -342,7 +271,7 @@ export function useFile({
       })
       .catch(() => {
         if (!cancelled) {
-          onToastRef.current(t("toastLoadFailed"));
+          onToast(t("toastLoadFailed"));
         }
       });
 
@@ -352,15 +281,15 @@ export function useFile({
         unlisten();
       }
     };
-  }, [loadData, resetSaveTarget]);
+  }, [adoptLoadedFile, loadPath, onToast]);
 
   return {
     openFile,
-    saveFile,
-    saveAs,
+    saveFile: () => save(false),
+    saveAs: () => save(true),
     loadPath,
     loadSample,
-    resetSaveTarget,
+    forgetDocument,
   };
 }
 
@@ -408,9 +337,8 @@ function extractDropPath(payload: FileDropPayload): string | null {
 }
 
 async function openBrowserFile(
-  loadData: UseFileOptions["loadData"],
+  adoptLoadedFile: AdoptLoadedFile,
   onToast: UseFileOptions["onToast"],
-  onHandle: (handle: FsFileHandle | null) => void,
 ): Promise<void> {
   const fsWindow = fsAccessWindow();
   if (fsWindow?.showOpenFilePicker) {
@@ -423,11 +351,11 @@ async function openBrowserFile(
         return;
       }
       const file = await handle.getFile();
-      await loadBrowserFile(file, loadData, onToast, () => onHandle(handle));
+      await loadBrowserFile(file, adoptLoadedFile, onToast, handle);
       return;
     } catch (error) {
       // User cancel → AbortError; fall through only for unexpected errors.
-      if (error instanceof DOMException && error.name === "AbortError") {
+      if (isPickerCancelled(error)) {
         return;
       }
       // Fall back to <input type=file>.
@@ -439,60 +367,42 @@ async function openBrowserFile(
   input.accept = ".csv,.tsv,.txt,.md,.markdown,.json,.yaml,.yml,text/csv,text/tab-separated-values";
   const file = await new Promise<File | null>((resolve) => {
     input.onchange = () => resolve(input.files?.[0] ?? null);
+    input.oncancel = () => resolve(null);
     input.click();
   });
   if (file) {
-    await loadBrowserFile(file, loadData, onToast, () => onHandle(null));
+    await loadBrowserFile(file, adoptLoadedFile, onToast);
   }
 }
 
 async function loadBrowserFile(
   file: File,
-  loadData: UseFileOptions["loadData"],
+  adoptLoadedFile: AdoptLoadedFile,
   onToast: UseFileOptions["onToast"],
-  onAdopt?: () => void,
+  handle?: FsFileHandle,
 ): Promise<void> {
   try {
     const format = formatFromPath(file.name);
-    let content = "";
-    let rows: CellValue[][];
-
-    if ((format === "csv" || format === "tsv") && file.size >= STREAM_PARSE_THRESHOLD) {
-      const peek = await file.slice(0, 64 * 1024).text();
-      const delimiter = format === "tsv" ? "\t" : detectDelimiter(peek);
-      const newline = detectNewline(peek);
-      rows = await parseCsvStream(streamFileText(file), delimiter, {
-        totalBytes: file.size,
-        onProgress: (ratio) => {
-          onToast(t("toastLoading", { percent: Math.round(ratio * 100) }));
-        },
-      });
-      onAdopt?.();
-      loadData(rows, {
-        fileName: file.name,
-        delimiter,
-        newline,
-        encoding: "utf-8",
-        format,
-      });
-      onToast(t("toastLoaded"));
-      return;
-    }
-
-    content = await file.text();
+    const streaming = (format === "csv" || format === "tsv") && file.size >= STREAM_PARSE_THRESHOLD;
+    const bytes = new Uint8Array(await (streaming ? file.slice(0, 64 * 1024) : file).arrayBuffer());
+    const content = decodeBrowserText(new TextDecoder("utf-8", { fatal: true }), bytes, streaming);
     const delimiter = format === "tsv" ? "\t" : detectDelimiter(content);
-    rows = parseTableText(content, format, delimiter);
-    onAdopt?.();
-    loadData(rows, {
+    const rows = streaming
+      ? await parseCsvStream(streamBrowserText(file), delimiter, {
+          totalBytes: file.size,
+          onProgress: (ratio) => onToast(t("toastLoading", { percent: Math.round(ratio * 100) })),
+        })
+      : parseTableText(content, format, delimiter);
+    adoptLoadedFile(rows, {
       fileName: file.name,
       delimiter,
       newline: detectNewline(content),
-      encoding: "utf-8",
+      encoding: browserTextEncoding(bytes),
       format,
-    });
+    }, handle);
     onToast(t("toastLoaded"));
-  } catch {
-    onToast(t("toastLoadFailed"));
+  } catch (error) {
+    onToast(t(error instanceof UnsupportedBrowserEncoding ? "toastUnsupportedBrowserEncoding" : "toastLoadFailed"));
   }
 }
 
@@ -508,7 +418,8 @@ function serializeOptions(meta: SheetMeta): SerializeOptions {
 }
 
 function saveErrorMessage(error: unknown): string {
-  if (typeof error === "string" && error.includes("cannot represent")) {
+  if (error instanceof UnsupportedBrowserEncoding ||
+    (typeof error === "string" && error.includes("cannot represent"))) {
     return t("toastSaveFailedEncoding");
   }
   return t("toastSaveFailed");
@@ -561,6 +472,18 @@ function fsAccessWindow(): FsWindow | null {
     return candidate;
   }
   return null;
+}
+
+function isPickerCancelled(error: unknown): boolean {
+  return error instanceof DOMException && error.name === "AbortError";
+}
+
+async function hasWritePermission(handle: FsFileHandle): Promise<boolean> {
+  const options = { mode: "readwrite" } as const;
+  if (!handle.queryPermission || await handle.queryPermission(options) === "granted") {
+    return true;
+  }
+  return await handle.requestPermission?.(options) === "granted";
 }
 
 function saveFilePickerTypes(): SaveFilePickerType[] {
