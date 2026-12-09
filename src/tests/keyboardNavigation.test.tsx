@@ -51,6 +51,7 @@ describe("keyboard navigation", () => {
             csvFormulaGuard={false}
             omitEmptyCells={false}
             theme="light"
+            locale="en"
             onEncodingChange={action}
             onNewlineChange={action}
             onZebraChange={setZebra}
@@ -58,6 +59,7 @@ describe("keyboard navigation", () => {
             onCsvFormulaGuardChange={action}
             onOmitEmptyCellsChange={action}
             onThemeChange={action}
+            onLocaleChange={action}
             onClose={close}
           />
           <HelpModal open={open === "help"} onClose={close} />

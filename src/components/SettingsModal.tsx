@@ -1,5 +1,5 @@
 import { ModalDialog } from "./ModalDialog";
-import { t } from "../lib/i18n";
+import { t, type Locale } from "../lib/i18n";
 import type { Encoding, Newline } from "../types/sheet";
 
 type SettingsModalProps = {
@@ -11,6 +11,7 @@ type SettingsModalProps = {
   csvFormulaGuard: boolean;
   omitEmptyCells: boolean;
   theme: "light" | "dark" | "system";
+  locale: Locale;
   useHeaderRow?: boolean;
   onEncodingChange: (encoding: Encoding) => void;
   onNewlineChange: (newline: Newline) => void;
@@ -19,6 +20,7 @@ type SettingsModalProps = {
   onCsvFormulaGuardChange: (enabled: boolean) => void;
   onOmitEmptyCellsChange: (enabled: boolean) => void;
   onThemeChange: (theme: "light" | "dark" | "system") => void;
+  onLocaleChange: (locale: Locale) => void;
   onUseHeaderRowChange?: (enabled: boolean) => void;
   onClose: () => void;
 };
@@ -32,6 +34,7 @@ export function SettingsModal({
   csvFormulaGuard,
   omitEmptyCells,
   theme,
+  locale,
   useHeaderRow = true,
   onEncodingChange,
   onNewlineChange,
@@ -40,6 +43,7 @@ export function SettingsModal({
   onCsvFormulaGuardChange,
   onOmitEmptyCellsChange,
   onThemeChange,
+  onLocaleChange,
   onUseHeaderRowChange,
   onClose,
 }: SettingsModalProps) {
@@ -121,6 +125,13 @@ export function SettingsModal({
             <option value="light">{t("light")}</option>
             <option value="dark">{t("dark")}</option>
             <option value="system">{t("system")}</option>
+          </select>
+        </label>
+        <label>
+          <span>{t("language")}</span>
+          <select value={locale} onChange={(event) => onLocaleChange(event.target.value as Locale)}>
+            <option value="ja" lang="ja">日本語</option>
+            <option value="en" lang="en">English</option>
           </select>
         </label>
         {onUseHeaderRowChange ? (

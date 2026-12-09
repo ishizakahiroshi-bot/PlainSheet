@@ -98,7 +98,7 @@ export default function App() {
   }, [selectionState.range]);
 
   useEffect(() => {
-    setLocale(settings.locale);
+    document.documentElement.lang = settings.locale;
   }, [settings.locale]);
 
   const [systemIsDark, setSystemIsDark] = useState(() =>
@@ -918,6 +918,7 @@ export default function App() {
         csvFormulaGuard={sheet.meta.csvFormulaGuard}
         omitEmptyCells={sheet.meta.omitEmptyCells}
         theme={settings.theme}
+        locale={settings.locale}
         useHeaderRow={settings.useHeaderRow}
         onEncodingChange={(encoding) => sheet.setMeta({ encoding, dirty: true })}
         onNewlineChange={(newline) => sheet.setMeta({ newline, dirty: true })}
@@ -926,6 +927,10 @@ export default function App() {
         onCsvFormulaGuardChange={(value) => sheet.setMeta({ csvFormulaGuard: value, dirty: true })}
         onOmitEmptyCellsChange={(value) => sheet.setMeta({ omitEmptyCells: value, dirty: true })}
         onThemeChange={(theme) => updateSettings({ theme })}
+        onLocaleChange={(locale) => {
+          setLocale(locale);
+          updateSettings({ locale });
+        }}
         onUseHeaderRowChange={(useHeaderRow) => updateSettings({ useHeaderRow })}
         onClose={() => setSettingsOpen(false)}
       />
