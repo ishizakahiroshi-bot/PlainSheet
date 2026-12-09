@@ -282,25 +282,3 @@ export async function parseCsvStream(
   }
   return finishCsvStream(state);
 }
-
-/** Yields decoded text chunks from a Blob/File stream. */
-export async function* streamFileText(file: Blob): AsyncGenerator<string> {
-  if (typeof file.stream !== "function") {
-    yield await file.text();
-    return;
-  }
-  const reader = file.stream().pipeThrough(new TextDecoderStream()).getReader();
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) {
-        break;
-      }
-      if (value) {
-        yield value;
-      }
-    }
-  } finally {
-    reader.releaseLock();
-  }
-}

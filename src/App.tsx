@@ -25,7 +25,7 @@ import {
   ZOOM_STEP,
 } from "./lib/settings";
 import { useDocuments, type ActiveDocumentLive, type DocumentSnapshot } from "./hooks/useDocuments";
-import { useFile } from "./hooks/useFile";
+import { isTauriRuntime, useFile } from "./hooks/useFile";
 import { useFilter } from "./hooks/useFilter";
 import { useHistory } from "./hooks/useHistory";
 import { useSelection, selectionToRange } from "./hooks/useSelection";
@@ -147,6 +147,7 @@ export default function App() {
   const getLive = useCallback((): ActiveDocumentLive => {
     const snap = history.snapshot();
     return {
+      revision: sheet.getRevision(),
       rows: rowsRef.current,
       meta: metaRef.current,
       colWidths: colWidthsRef.current,
@@ -154,11 +155,16 @@ export default function App() {
       range: rangeRef.current,
       history: snap,
     };
-  }, [history]);
+  }, [history, sheet]);
 
   const applyDocument = useCallback(
     (doc: DocumentSnapshot) => {
-      sheet.restoreState(doc.rows, doc.meta, doc.colWidths);
+      rowsRef.current = doc.rows;
+      metaRef.current = doc.meta;
+      colWidthsRef.current = doc.colWidths;
+      selectionRef.current = doc.selection;
+      rangeRef.current = doc.range;
+      sheet.restoreState(doc.rows, doc.meta, doc.colWidths, doc.revision);
       history.restore(doc.history.undo, doc.history.redo);
       if (doc.range) {
         selectionState.selectRange(doc.range);
@@ -189,27 +195,43 @@ export default function App() {
 
   const loadIntoWorkspace = useCallback(
     (rows: CellValue[][], meta: Partial<SheetMeta>) => {
-      if (isBlankStarter()) {
-        workspace.replaceActiveContent(rows, meta);
-        sheet.loadData(rows, meta);
-        history.reset();
-        selectionState.setSelection({ row: 0, col: 0 });
-        filter.clearAll();
-        return;
-      }
-      const doc = workspace.openDocument(rows, meta, getLive());
+      const doc = workspace.openDocument(rows, meta, getLive(), isBlankStarter());
       applyDocument(doc);
+      return doc.id;
     },
-    [isBlankStarter, sheet, history, selectionState, filter, workspace, getLive, applyDocument],
+    [isBlankStarter, workspace, getLive, applyDocument],
   );
 
   const file = useFile({
     loadData: loadIntoWorkspace,
-    updateMeta: (meta) => sheet.setMeta(meta),
-    getRows: () => rowsRef.current,
-    getMeta: () => metaRef.current,
+    getDocument: () => ({
+      id: workspace.getActiveId(),
+      revision: sheet.getRevision(),
+      rows: rowsRef.current,
+      meta: metaRef.current,
+    }),
+    applySave: (source, savedMeta) => {
+      const isActive = source.id === workspace.getActiveId();
+      const meta = workspace.updateSavedDocument(source.id, (current) => {
+        if (current.revision === source.revision) {
+          return { ...current.meta, ...savedMeta };
+        }
+        return {
+          ...current.meta,
+          ...savedMeta,
+          encoding: current.meta.encoding === source.meta.encoding
+            ? savedMeta.encoding ?? current.meta.encoding
+            : current.meta.encoding,
+          dirty: current.meta.dirty,
+        };
+      }, isActive ? getLive() : undefined);
+      if (meta && isActive) {
+        metaRef.current = meta;
+        sheet.applySavedMeta(meta);
+      }
+      return meta !== null;
+    },
     onToast: showToast,
-    confirmDiscard: () => window.confirm(t("confirmUnsaved")),
     onRecentPath: (path) => {
       updateSettings((current) => ({
         recentFiles: pushRecentFile(current.recentFiles, path),
@@ -251,11 +273,14 @@ export default function App() {
         return;
       }
       const result = workspace.closeDocument(id, getLive());
-      if (result.closed && result.next) {
+      if (result.closed) {
+        file.forgetDocument(id);
+      }
+      if (result.next) {
         applyDocument(result.next);
       }
     },
-    [workspace, sheet.meta.dirty, getLive, applyDocument],
+    [workspace, sheet.meta.dirty, file.forgetDocument, getLive, applyDocument],
   );
 
   const visibleRows = useMemo(() => filter.getVisibleRows(sheet.rows), [filter, sheet.rows]);
@@ -917,6 +942,7 @@ export default function App() {
       <SettingsModal
         open={settingsOpen}
         encoding={sheet.meta.encoding}
+        desktopEncoding={isTauriRuntime()}
         newline={sheet.meta.newline}
         zebra={settings.zebra}
         headerHighlight={settings.headerHighlight}
