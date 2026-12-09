@@ -14,7 +14,7 @@ import { TabBar } from "./components/TabBar";
 import { TitleBar } from "./components/TitleBar";
 import { Toast } from "./components/Toast";
 import { Toolbar } from "./components/Toolbar";
-import { parseClipboardText, rangeTsv, normalizeRange } from "./lib/clipboard";
+import { normalizeRange, parseClipboardText, pasteTargetRows, rangeTsv, rowsInRange } from "./lib/clipboard";
 import { setLocale, t } from "./lib/i18n";
 import { parseCellRef } from "./lib/cellref";
 import { sortRows, type SortDirection } from "./lib/sort";
@@ -264,6 +264,13 @@ export default function App() {
     () => (filter.hasFilters ? visibleRows.map((row) => row.sourceIndex) : null),
     [filter.hasFilters, visibleRows],
   );
+  const activeFilterColumns = useMemo(() => [...filter.filters.keys()].sort((a, b) => a - b), [filter.filters]);
+  const clipboardScope = useMemo(
+    () => ({ id: workspace.activeId, rows: sheet.rows, visible: rowSourceIndexes }),
+    [workspace.activeId, sheet.rows, rowSourceIndexes],
+  );
+  const clipboardScopeRef = useRef(clipboardScope);
+  clipboardScopeRef.current = clipboardScope;
 
   const searchHits = useMemo(
     () => findSearchHits(sheet.rows, query, searchOptions),
@@ -290,6 +297,13 @@ export default function App() {
 
   const currentValue = sheet.rows[selectionState.selection.row]?.[selectionState.selection.col] ?? "";
   const selectedReference = referenceForSelection(selectionState.selection, selectionState.range);
+  const currentRange = selectionToRange(selectionState.selection, selectionState.range);
+  const selectedSourceRows = useMemo(
+    () => rowSourceIndexes && (selectedRows.length
+      ? selectedRows.filter((row) => rowSourceIndexes.includes(row))
+      : rowsInRange(selectionToRange(selectionState.selection, selectionState.range), rowSourceIndexes)),
+    [rowSourceIndexes, selectedRows, selectionState.selection, selectionState.range],
+  );
 
   const recordBeforeChange = useCallback(() => {
     history.record(sheet.rows, selectionState.selection);
@@ -301,6 +315,9 @@ export default function App() {
   };
 
   const commitCell = (row: number, col: number, value: string, reselect: boolean) => {
+    if (rowSourceIndexes && !rowSourceIndexes.includes(row)) {
+      return;
+    }
     const previousValue = sheet.rows[row]?.[col] ?? "";
     if (previousValue !== value) {
       recordBeforeChange();
@@ -319,10 +336,17 @@ export default function App() {
     }
   };
 
-  const copySelection = async (overrideRange?: Exclude<Range, null>) => {
-    const selected = overrideRange ?? selectionToRange(selectionState.selection, selectionState.range);
+  const operationRows = (overrideRange?: Exclude<Range, null>) =>
+    overrideRange
+      ? rowsInRange(overrideRange, rowSourceIndexes)
+      : selectedSourceRows ?? rowsInRange(currentRange);
+
+  const copyCells = async (selected: Exclude<Range, null>, rowIndexes: number[]) => {
+    if (rowIndexes.length === 0) {
+      return false;
+    }
     const normalized = normalizeRange(selected);
-    const text = rangeTsv(sheet.rows, selected);
+    const text = rangeTsv(sheet.rows, selected, rowIndexes);
     if (!navigator.clipboard) {
       showToast(t("toastClipboardUnavailable"));
       return false;
@@ -331,7 +355,7 @@ export default function App() {
       await navigator.clipboard.writeText(text);
       showToast(
         t("toastCopiedRange", {
-          rows: normalized.endRow - normalized.startRow + 1,
+          rows: rowIndexes.length,
           cols: normalized.endCol - normalized.startCol + 1,
         }),
       );
@@ -342,31 +366,34 @@ export default function App() {
     }
   };
 
+  const copySelection = (overrideRange?: Exclude<Range, null>) =>
+    copyCells(overrideRange ?? currentRange, operationRows(overrideRange));
+
   const cutSelection = async (overrideRange?: Exclude<Range, null>) => {
-    const selected = overrideRange ?? selectionToRange(selectionState.selection, selectionState.range);
-    const ok = await copySelection(selected);
-    if (!ok) {
-      return;
+    const selected = overrideRange ?? currentRange;
+    const rowIndexes = operationRows(overrideRange);
+    if (await copyCells(selected, rowIndexes) && clipboardScopeRef.current === clipboardScope) {
+      clearCells(selected, rowIndexes);
     }
-    const normalized = normalizeRange(selected);
-    let wouldChange = false;
-    for (let r = normalized.startRow; r <= normalized.endRow && !wouldChange; r += 1) {
-      const row = sheet.rows[r];
-      if (!row) {
-        continue;
-      }
-      for (let c = normalized.startCol; c <= normalized.endCol; c += 1) {
-        if ((row[c] ?? "") !== "") {
-          wouldChange = true;
-          break;
-        }
-      }
-    }
-    if (!wouldChange) {
+  };
+
+  const pasteCells = (row: number, col: number, grid: CellValue[][]) => {
+    const rowIndexes = pasteTargetRows(row, grid.length, rowSourceIndexes);
+    if (rowIndexes.length === 0) {
       return;
     }
     recordBeforeChange();
-    sheet.clearRange(selected);
+    const pasted = sheet.pasteGrid(rowIndexes, col, grid);
+    if (pasted) {
+      selectionState.selectRange(pasted);
+      setSelectedRows([]);
+      setSelectedColumns([]);
+      const { startCol, endCol } = normalizeRange(pasted);
+      showToast(t(rowIndexes.length < grid.length ? "toastPastedVisibleRange" : "toastPastedRange", {
+        rows: rowIndexes.length,
+        cols: endCol - startCol + 1,
+      }));
+    }
   };
 
   const pasteClipboard = async (start?: { row: number; col: number }) => {
@@ -376,46 +403,25 @@ export default function App() {
     }
     try {
       const text = await navigator.clipboard.readText();
-      const grid = parseClipboardText(text);
-      const row = start?.row ?? selectionState.selection.row;
-      const col = start?.col ?? selectionState.selection.col;
-      recordBeforeChange();
-      const pastedRange = sheet.pasteGrid(row, col, grid);
-      selectionState.selectRange(pastedRange);
-      const normalized = normalizeRange(pastedRange);
-      showToast(
-        t("toastPastedRange", {
-          rows: normalized.endRow - normalized.startRow + 1,
-          cols: normalized.endCol - normalized.startCol + 1,
-        }),
-      );
+      if (clipboardScopeRef.current === clipboardScope) {
+        pasteCells(start?.row ?? selectionState.selection.row, start?.col ?? selectionState.selection.col, parseClipboardText(text));
+      }
     } catch {
       showToast(t("toastClipboardUnavailable"));
     }
   };
 
-  const clearSelectedCells = (overrideRange?: Exclude<Range, null>) => {
-    const selected = overrideRange ?? selectionToRange(selectionState.selection, selectionState.range);
-    const normalized = normalizeRange(selected);
-    let wouldChange = false;
-    for (let r = normalized.startRow; r <= normalized.endRow && !wouldChange; r += 1) {
-      const row = sheet.rows[r];
-      if (!row) {
-        continue;
-      }
-      for (let c = normalized.startCol; c <= normalized.endCol; c += 1) {
-        if ((row[c] ?? "") !== "") {
-          wouldChange = true;
-          break;
-        }
-      }
-    }
-    if (!wouldChange) {
+  const clearCells = (selected: Exclude<Range, null>, rowIndexes: number[]) => {
+    const { startCol, endCol } = normalizeRange(selected);
+    if (!rowIndexes.some((row) => sheet.rows[row]?.slice(startCol, endCol + 1).some((cell) => cell !== ""))) {
       return;
     }
     recordBeforeChange();
-    sheet.clearRange(selected);
+    sheet.clearRange(selected, rowIndexes);
   };
+
+  const clearSelectedCells = (overrideRange?: Exclude<Range, null>) =>
+    clearCells(overrideRange ?? currentRange, operationRows(overrideRange));
 
   const openContextMenu = (kind: ContextMenuKind, row: number, col: number, x: number, y: number) => {
     setContextMenu({ kind, row, col, x, y });
@@ -453,8 +459,13 @@ export default function App() {
     if (!contextMenu) {
       return;
     }
+    setSelectedRows([]);
+    setSelectedColumns([]);
     if (contextMenu.kind === "column") {
-      selectionState.selectColumn(contextMenu.col, Math.max(sheet.rows.length, 1));
+      const range = rangeFromContextMenu();
+      if (range) {
+        selectionState.selectRange(range);
+      }
     } else if (contextMenu.kind === "row") {
       selectionState.selectRow(contextMenu.row, Math.max(sheet.columnCount, 1));
     } else {
@@ -742,17 +753,18 @@ export default function App() {
       />
       {hasData ? (
         <>
-          <FormulaBar
+          {(!rowSourceIndexes || rowSourceIndexes.includes(selectionState.selection.row)) && <FormulaBar
             row={selectionState.selection.row}
             col={selectionState.selection.col}
             reference={selectedReference}
             value={currentValue}
             onCommit={(row, col, value, reselect) => commitCell(row, col, value, reselect)}
             onJump={handleJump}
-          />
+          />}
           <GlideSheet
             rows={displayRows}
             rowSourceIndexes={rowSourceIndexes}
+            filteredColumns={activeFilterColumns}
             columnCount={sheet.columnCount}
             colWidths={sheet.colWidths}
             selection={selectionState.selection}
@@ -777,11 +789,8 @@ export default function App() {
             }}
             onRowsSelected={setSelectedRows}
             onColumnsSelected={setSelectedColumns}
-            onPasteGrid={(startRow, startCol, grid) => {
-              recordBeforeChange();
-              const pasted = sheet.pasteGrid(startRow, startCol, grid);
-              selectionState.selectRange(pasted);
-            }}
+            onPasteGrid={pasteCells}
+            onClear={() => clearSelectedCells()}
             onFill={(updates) => {
               if (updates.length === 0) {
                 return;
@@ -828,6 +837,10 @@ export default function App() {
         columnCount={sheet.columnCount}
         selection={selectionState.selection}
         range={selectionState.range}
+        selectedSourceRows={selectedSourceRows}
+        visibleRowCount={rowSourceIndexes?.length}
+        filteredColumns={activeFilterColumns}
+        onClearFilters={filter.clearAll}
         meta={sheet.meta}
         zoom={settings.zoom}
       />
@@ -881,15 +894,16 @@ export default function App() {
           if (!contextMenu) {
             return;
           }
-          if (filter.filters.has(contextMenu.col)) {
-            filter.setColumnFilter(contextMenu.col, null);
-            return;
-          }
           setFilterPopover({
             col: contextMenu.col,
             x: contextMenu.x,
             y: contextMenu.y,
           });
+        }}
+        onClearFilter={() => {
+          if (contextMenu) {
+            filter.setColumnFilter(contextMenu.col, null);
+          }
         }}
         onFreezeToHere={() => {
           if (contextMenu) {

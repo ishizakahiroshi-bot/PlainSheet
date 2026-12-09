@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { t } from "../lib/i18n";
 import { uniqueColumnValues } from "../hooks/useFilter";
 import type { CellValue } from "../types/sheet";
@@ -23,6 +23,19 @@ export function FilterPopover({ state, rows, selected, onApply, onClose }: Filte
     [rows, state],
   );
   const [checked, setChecked] = useState<Set<string>>(new Set());
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const [position, setPosition] = useState({ left: 0, top: 0 });
+
+  useLayoutEffect(() => {
+    if (!state || !popoverRef.current) {
+      return;
+    }
+    const { width, height } = popoverRef.current.getBoundingClientRect();
+    setPosition({
+      left: Math.max(8, Math.min(state.x, window.innerWidth - width - 8)),
+      top: Math.max(8, Math.min(state.y, window.innerHeight - height - 8)),
+    });
+  }, [state, values]);
 
   useEffect(() => {
     if (!state) {
@@ -58,10 +71,11 @@ export function FilterPopover({ state, rows, selected, onApply, onClose }: Filte
 
   return (
     <div
+      ref={popoverRef}
       className="filterPopover"
       role="dialog"
       aria-label={t("filter")}
-      style={{ left: state.x, top: state.y }}
+      style={position}
     >
       <div className="filterPopover__actions">
         <button
@@ -84,7 +98,7 @@ export function FilterPopover({ state, rows, selected, onApply, onClose }: Filte
         {values.map((value) => {
           const label = value === "" ? t("filterBlank") : value;
           return (
-            <label key={value === "" ? "__blank__" : value} className="filterPopover__item">
+            <label key={value} className="filterPopover__item">
               <input
                 type="checkbox"
                 checked={checked.has(value)}

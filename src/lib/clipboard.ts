@@ -1,14 +1,18 @@
 import type { CellValue, Range } from "../types/sheet";
 import { parseCsv, serializeCsv } from "./csv";
 
-export function rangeTsv(rows: readonly (readonly CellValue[])[], range: Range): string {
+export function rangeTsv(
+  rows: readonly (readonly CellValue[])[],
+  range: Range,
+  rowIndexes?: readonly number[],
+): string {
   if (range === null) {
     return "";
   }
 
   const normalized = normalizeRange(range);
   const selected: CellValue[][] = [];
-  for (let rowIndex = normalized.startRow; rowIndex <= normalized.endRow; rowIndex += 1) {
+  for (const rowIndex of rowIndexes ?? rowsInRange(normalized)) {
     const row: CellValue[] = [];
     for (let colIndex = normalized.startCol; colIndex <= normalized.endCol; colIndex += 1) {
       row.push(rows[rowIndex]?.[colIndex] ?? "");
@@ -17,6 +21,25 @@ export function rangeTsv(rows: readonly (readonly CellValue[])[], range: Range):
   }
 
   return serializeCsv(selected, "\t", "LF");
+}
+
+export function rowsInRange(range: Exclude<Range, null>, visibleRows?: readonly number[] | null): number[] {
+  const { startRow, endRow } = normalizeRange(range);
+  return visibleRows
+    ? visibleRows.filter((row) => startRow <= row && row <= endRow)
+    : Array.from({ length: endRow - startRow + 1 }, (_, offset) => startRow + offset);
+}
+
+export function pasteTargetRows(
+  startRow: number,
+  count: number,
+  visibleRows?: readonly number[] | null,
+): number[] {
+  if (!visibleRows) {
+    return Array.from({ length: count }, (_, offset) => startRow + offset);
+  }
+  const index = visibleRows.indexOf(startRow);
+  return index === -1 ? [] : visibleRows.slice(index, index + count);
 }
 
 export function parseClipboardText(text: string): CellValue[][] {

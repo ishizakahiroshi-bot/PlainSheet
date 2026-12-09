@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { calculateColumnWidths } from "../lib/columnWidth";
 import type { CellValue, ColumnWidthMap, Range, SheetMeta } from "../types/sheet";
 import { DEFAULT_META } from "../types/sheet";
-import { normalizeRange } from "../lib/clipboard";
+import { normalizeRange, rowsInRange } from "../lib/clipboard";
 
 export function useSheet() {
   const [rows, setRowsState] = useState<CellValue[][]>([]);
@@ -145,7 +145,7 @@ export function useSheet() {
     setColWidths({ ...nextColWidths });
   }
 
-  function clearRange(range: Range): void {
+  function clearRange(range: Range, rowIndexes?: readonly number[]): void {
     if (range === null) {
       return;
     }
@@ -155,7 +155,7 @@ export function useSheet() {
     // undo entry for an empty clear.
     let changed = false;
     const next = cloneRows(rows);
-    for (let rowIndex = normalized.startRow; rowIndex <= normalized.endRow; rowIndex += 1) {
+    for (const rowIndex of rowIndexes ?? rowsInRange(normalized)) {
       if (rowIndex >= next.length) {
         continue;
       }
@@ -175,20 +175,26 @@ export function useSheet() {
     replaceRows(trimTrailingEmptyRows(next));
   }
 
-  function pasteGrid(startRow: number, startCol: number, grid: CellValue[][]): Exclude<Range, null> {
-    const rowCount = Math.max(grid.length, 1);
-    const colCount = Math.max(...grid.map((row) => row.length), 1);
-    const next = ensureSize(rows, startRow + rowCount, startCol + colCount);
-    for (let rowOffset = 0; rowOffset < grid.length; rowOffset += 1) {
-      for (let colOffset = 0; colOffset < grid[rowOffset].length; colOffset += 1) {
-        next[startRow + rowOffset][startCol + colOffset] = grid[rowOffset][colOffset];
+  function pasteGrid(rowIndexes: readonly number[], startCol: number, grid: CellValue[][]): Range {
+    const startRow = rowIndexes[0];
+    const endRow = rowIndexes.at(-1);
+    if (startRow === undefined || endRow === undefined) {
+      return null;
+    }
+    const destinationGrid = grid.slice(0, rowIndexes.length);
+    const colCount = destinationGrid.reduce((max, row) => Math.max(max, row.length), 1);
+    const next = ensureSize(rows, endRow + 1, startCol + colCount);
+    for (let rowOffset = 0; rowOffset < destinationGrid.length; rowOffset += 1) {
+      const row = destinationGrid[rowOffset]!;
+      for (let colOffset = 0; colOffset < row.length; colOffset += 1) {
+        next[rowIndexes[rowOffset]!][startCol + colOffset] = row[colOffset]!;
       }
     }
     replaceRows(trimTrailingEmptyRows(next));
     return {
       startRow,
       startCol,
-      endRow: startRow + rowCount - 1,
+      endRow,
       endCol: startCol + colCount - 1,
     };
   }
