@@ -25,6 +25,7 @@ type GlideSheetProps = {
   rows: CellValue[][];
   /** Optional mapping from visible row index → source row index (filter mode). */
   rowSourceIndexes?: number[] | null;
+  filteredColumns: readonly number[];
   columnCount: number;
   colWidths: ColumnWidthMap;
   selection: { row: number; col: number };
@@ -46,6 +47,7 @@ type GlideSheetProps = {
   onPasteGrid: (startRow: number, startCol: number, grid: CellValue[][]) => void;
   onFill?: (updates: { row: number; col: number; value: string }[]) => void;
   onCut?: () => void;
+  onClear?: () => void;
   onOpenContextMenu: (kind: ContextMenuKind, row: number, col: number, x: number, y: number) => void;
   onHeaderMenuClick?: (col: number, bounds: { x: number; y: number; width: number; height: number }) => void;
 };
@@ -98,6 +100,7 @@ function compactToIndexes(selection: CompactSelection): number[] {
 export function GlideSheet({
   rows,
   rowSourceIndexes,
+  filteredColumns,
   columnCount,
   colWidths,
   selection,
@@ -119,6 +122,7 @@ export function GlideSheet({
   onPasteGrid,
   onFill,
   onCut,
+  onClear,
   onOpenContextMenu,
   onHeaderMenuClick,
 }: GlideSheetProps) {
@@ -144,22 +148,22 @@ export function GlideSheet({
     if (!map) {
       return sourceRow;
     }
-    const index = map.indexOf(sourceRow);
-    return index >= 0 ? index : sourceRow;
+    return map.indexOf(sourceRow);
   }, []);
 
   const columns = useMemo<GridColumn[]>(
     () =>
       Array.from({ length: Math.max(columnCount + BUFFER_COLS, MIN_GRID_COLS) }, (_, index) => ({
-        title: columnName(index),
+        title: columnName(index) + (filteredColumns.includes(index) ? " ●" : ""),
         id: String(index),
         width: colWidths[index] ?? 120,
         hasMenu: true,
       })),
-    [columnCount, colWidths],
+    [columnCount, colWidths, filteredColumns],
   );
 
-  const rowCount = Math.max(rows.length + BUFFER_ROWS, MIN_GRID_ROWS);
+  const rowCount = rowSourceIndexes ? rows.length : Math.max(rows.length + BUFFER_ROWS, MIN_GRID_ROWS);
+  const maxRow = Math.min(rows.length + BUFFER_ROWS, rowCount) - 1;
   const rowHeight = Math.round(28 * zoom);
   const headerHeight = Math.round(32 * zoom);
   const fontSize = Math.max(11, Math.round(13 * zoom));
@@ -218,7 +222,6 @@ export function GlideSheet({
 
   const handleGridSelectionChange = useCallback(
     (next: GridSelection) => {
-      const maxRow = Math.max(0, rows.length + BUFFER_ROWS - 1);
       const maxCol = Math.max(0, columnCount + BUFFER_COLS - 1);
 
       const selectedRows = compactToIndexes(next.rows).filter((index) => index <= maxRow);
@@ -235,6 +238,10 @@ export function GlideSheet({
       }
 
       const current = next.current;
+      if (maxRow < 0) {
+        setGridSelection({ columns: next.columns, rows: CompactSelection.empty() });
+        return;
+      }
       if (!current) {
         setGridSelection(next);
         if (selectedRows.length > 0) {
@@ -253,11 +260,11 @@ export function GlideSheet({
           const first = selectedCols[0]!;
           const last = selectedCols[selectedCols.length - 1]!;
           onSelectionChange(
-            { row: 0, col: first },
+            { row: toSourceRow(0), col: first },
             {
-              startRow: 0,
+              startRow: toSourceRow(0),
               startCol: first,
-              endRow: Math.max(0, rows.length - 1),
+              endRow: toSourceRow(Math.max(0, rows.length - 1)),
               endCol: last,
             },
           );
@@ -289,7 +296,7 @@ export function GlideSheet({
             };
       onSelectionChange({ row: toSourceRow(row), col }, rangeValue);
     },
-    [onSelectionChange, onRowsSelected, onColumnsSelected, rows.length, columnCount, toSourceRow],
+    [onSelectionChange, onRowsSelected, onColumnsSelected, rows.length, columnCount, maxRow, toSourceRow],
   );
 
   const highlightRegions = useMemo<Highlight[]>(() => {
@@ -297,7 +304,7 @@ export function GlideSheet({
     for (const key of searchHits) {
       const [sourceRow, col] = key.split(":").map(Number);
       const visibleRow = toVisibleRow(sourceRow);
-      if (rowSourceIndexes && (visibleRow < 0 || !rowSourceIndexes.includes(sourceRow))) {
+      if (visibleRow < 0) {
         continue;
       }
       regions.push({
@@ -316,6 +323,9 @@ export function GlideSheet({
     }
     const [sourceRow, col] = hit.split(":").map(Number);
     const row = toVisibleRow(sourceRow);
+    if (row < 0) {
+      return;
+    }
     setGridSelection({
       columns: CompactSelection.empty(),
       rows: CompactSelection.empty(),
@@ -329,6 +339,9 @@ export function GlideSheet({
       return;
     }
     const row = toVisibleRow(focusCell.row);
+    if (row < 0) {
+      return;
+    }
     const col = focusCell.col;
     setGridSelection({
       columns: CompactSelection.empty(),
@@ -343,10 +356,14 @@ export function GlideSheet({
   const rangeEndRow = range?.endRow;
   const rangeEndCol = range?.endCol;
   useEffect(() => {
-    const maxRow = Math.max(0, rows.length + BUFFER_ROWS - 1);
     const maxCol = Math.max(0, columnCount + BUFFER_COLS - 1);
     const col = Math.min(Math.max(0, selection.col), maxCol);
-    const row = Math.min(Math.max(0, toVisibleRow(selection.row)), maxRow);
+    const visibleRow = toVisibleRow(selection.row);
+    if (visibleRow < 0) {
+      setGridSelection({ columns: CompactSelection.empty(), rows: CompactSelection.empty() });
+      return;
+    }
+    const row = Math.min(visibleRow, maxRow);
     let rect: { x: number; y: number; width: number; height: number };
     if (
       rangeStartRow !== undefined &&
@@ -354,9 +371,13 @@ export function GlideSheet({
       rangeEndRow !== undefined &&
       rangeEndCol !== undefined
     ) {
-      const startRow = Math.min(toVisibleRow(rangeStartRow), toVisibleRow(rangeEndRow));
+      const rowIndexes = sourceMapRef.current;
+      const first = rowIndexes?.findIndex((sourceRow) => sourceRow >= rangeStartRow) ?? rangeStartRow;
+      const afterLast = rowIndexes?.findIndex((sourceRow) => sourceRow > rangeEndRow);
+      const last = afterLast === undefined ? rangeEndRow : afterLast < 0 ? maxRow : afterLast - 1;
+      const startRow = first < 0 ? row : Math.min(first, row);
       const startCol = Math.min(rangeStartCol, rangeEndCol);
-      const endRow = Math.min(Math.max(toVisibleRow(rangeStartRow), toVisibleRow(rangeEndRow)), maxRow);
+      const endRow = Math.min(Math.max(last, row), maxRow);
       const endCol = Math.min(Math.max(rangeStartCol, rangeEndCol), maxCol);
       rect = {
         x: startCol,
@@ -379,7 +400,8 @@ export function GlideSheet({
     rangeStartCol,
     rangeEndRow,
     rangeEndCol,
-    rows.length,
+    maxRow,
+    rowSourceIndexes,
     columnCount,
     toVisibleRow,
   ]);
@@ -507,12 +529,18 @@ export function GlideSheet({
           );
           return false;
         }}
+        onDelete={rowSourceIndexes && onClear ? () => {
+          onClear();
+          return false;
+        } : undefined}
         gridSelection={gridSelection}
         onGridSelectionChange={handleGridSelectionChange}
         onColumnResize={(_column, newSize, colIndex) => onColumnResize(colIndex, newSize)}
         onCellContextMenu={(cell, event) => {
           event.preventDefault();
-          const maxRow = Math.max(0, rows.length + BUFFER_ROWS - 1);
+          if (maxRow < 0) {
+            return;
+          }
           const maxCol = Math.max(0, columnCount + BUFFER_COLS - 1);
           const visibleRow = Math.min(cell[1], maxRow);
           onOpenContextMenu(

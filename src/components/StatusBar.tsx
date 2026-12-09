@@ -1,5 +1,6 @@
 import { t } from "../lib/i18n";
-import { normalizeRange } from "../lib/clipboard";
+import { normalizeRange, rowsInRange } from "../lib/clipboard";
+import { columnName } from "../lib/columns";
 import type { CellValue, Range, Selection, SheetMeta } from "../types/sheet";
 
 type StatusBarProps = {
@@ -7,6 +8,10 @@ type StatusBarProps = {
   columnCount: number;
   selection: Selection;
   range: Range;
+  selectedSourceRows?: readonly number[] | null;
+  visibleRowCount?: number;
+  filteredColumns?: readonly number[];
+  onClearFilters?: () => void;
   meta: SheetMeta;
   zoom?: number;
 };
@@ -20,7 +25,18 @@ export type SelectionStats = {
   min: string | null;
 };
 
-export function StatusBar({ rows, columnCount, selection, range, meta, zoom }: StatusBarProps) {
+export function StatusBar({
+  rows,
+  columnCount,
+  selection,
+  range,
+  selectedSourceRows,
+  visibleRowCount,
+  filteredColumns,
+  onClearFilters,
+  meta,
+  zoom,
+}: StatusBarProps) {
   const selectedRange =
     range ??
     ({
@@ -30,14 +46,27 @@ export function StatusBar({ rows, columnCount, selection, range, meta, zoom }: S
       endCol: selection.col,
     } as const);
   const normalized = normalizeRange(selectedRange);
-  const selectedRows = normalized.endRow - normalized.startRow + 1;
+  const selectedRows = selectedSourceRows?.length ?? normalized.endRow - normalized.startRow + 1;
   const selectedCols = normalized.endCol - normalized.startCol + 1;
-  const stats = calculateSelectionStats(rows, selectedRange);
+  const stats = calculateSelectionStats(rows, selectedRange, selectedSourceRows);
   const zoomPercent = zoom !== undefined ? Math.round(zoom * 100) : null;
+  const filteredLabel = filteredColumns?.length
+    ? t("filteredColumns", { columns: filteredColumns.map(columnName).join(", ") })
+    : null;
 
   return (
     <footer className="statusBar">
-      <span>{t("rowsCols", { rows: rows.length, cols: columnCount })}</span>
+      <span>{visibleRowCount === undefined
+        ? t("rowsCols", { rows: rows.length, cols: columnCount })
+        : t("visibleRows", { visible: visibleRowCount, total: rows.length, cols: columnCount })}</span>
+      {filteredLabel && (
+        <button className="statusBar__filter" type="button"
+          aria-label={`${t("filterAll")} (${filteredLabel})`}
+          title={t("filterAll")} onClick={onClearFilters}
+        >
+          {filteredLabel} ×
+        </button>
+      )}
       <span>{t("selectedRange", { rows: selectedRows, cols: selectedCols })}</span>
       <span>{meta.encoding.toUpperCase()}</span>
       <span>{meta.newline}</span>
@@ -52,11 +81,12 @@ export function StatusBar({ rows, columnCount, selection, range, meta, zoom }: S
 export function calculateSelectionStats(
   rows: CellValue[][],
   range: Exclude<Range, null>,
+  selectedSourceRows?: readonly number[] | null,
 ): SelectionStats | null {
   const normalized = normalizeRange(range);
   const numbers: number[] = [];
   let count = 0;
-  for (let rowIndex = normalized.startRow; rowIndex <= normalized.endRow; rowIndex += 1) {
+  for (const rowIndex of selectedSourceRows ?? rowsInRange(normalized)) {
     for (let colIndex = normalized.startCol; colIndex <= normalized.endCol; colIndex += 1) {
       const value = rows[rowIndex]?.[colIndex] ?? "";
       if (value.trim() !== "") {

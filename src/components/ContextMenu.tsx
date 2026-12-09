@@ -40,6 +40,7 @@ type ContextMenuProps = {
   onSortAsc?: () => void;
   onSortDesc?: () => void;
   onFilter?: () => void;
+  onClearFilter?: () => void;
   onFreezeToHere?: () => void;
   onUnfreeze?: () => void;
   filterActive?: boolean;
@@ -70,6 +71,7 @@ export function ContextMenu({
   onSortAsc,
   onSortDesc,
   onFilter,
+  onClearFilter,
   onFreezeToHere,
   onUnfreeze,
   filterActive,
@@ -141,11 +143,14 @@ export function ContextMenu({
     ...(onFilter
       ? [
           {
-            label: filterActive ? t("filterClear") : t("filter"),
+            label: filterActive ? t("filterEdit") : t("filter"),
             icon: <Filter size={15} aria-hidden="true" />,
             action: onFilter,
           },
         ]
+      : []),
+    ...(filterActive && onClearFilter
+      ? [{ label: t("filterClear"), icon: <Filter size={15} aria-hidden="true" />, action: onClearFilter }]
       : []),
     ...(onFreezeToHere
       ? [
