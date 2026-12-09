@@ -36,6 +36,7 @@ import type { CellValue, Range, Selection, SheetMeta } from "./types/sheet";
 
 type PendingConfirm = {
   action: () => void;
+  fallbackFocus: HTMLElement | null;
 } | null;
 
 type SearchHit = {
@@ -54,6 +55,7 @@ export default function App() {
   const [contextMenu, setContextMenu] = useState<ContextMenuState>(null);
   const [filterPopover, setFilterPopover] = useState<FilterPopoverState>(null);
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirm>(null);
+  const contextOrigin = useRef<HTMLElement | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [helpOpen, setHelpOpen] = useState(false);
@@ -96,7 +98,7 @@ export default function App() {
   }, [selectionState.range]);
 
   useEffect(() => {
-    setLocale(settings.locale);
+    document.documentElement.lang = settings.locale;
   }, [settings.locale]);
 
   const [systemIsDark, setSystemIsDark] = useState(() =>
@@ -418,6 +420,7 @@ export default function App() {
   };
 
   const openContextMenu = (kind: ContextMenuKind, row: number, col: number, x: number, y: number) => {
+    contextOrigin.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     setContextMenu({ kind, row, col, x, y });
   };
 
@@ -500,6 +503,7 @@ export default function App() {
         ? selectedRows
         : [contextMenu?.row ?? selectionState.selection.row];
     setPendingConfirm({
+      fallbackFocus: contextMenu ? contextOrigin.current : null,
       action: () => {
         recordBeforeChange();
         sheet.deleteRows(indexes);
@@ -519,6 +523,7 @@ export default function App() {
         ? selectedColumns
         : [contextMenu?.col ?? selectionState.selection.col];
     setPendingConfirm({
+      fallbackFocus: contextMenu ? contextOrigin.current : null,
       action: () => {
         recordBeforeChange();
         sheet.deleteColumns(indexes);
@@ -631,6 +636,7 @@ export default function App() {
   };
 
   const handleKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    if (settingsOpen || helpOpen || pendingConfirm) return;
     const target = event.target;
     const editingText =
       target instanceof HTMLInputElement ||
@@ -669,18 +675,6 @@ export default function App() {
       event.preventDefault();
       updateSettings({ zoom: 1 });
     } else if (!editingText && event.key === "Escape") {
-      if (settingsOpen) {
-        setSettingsOpen(false);
-        return;
-      }
-      if (helpOpen) {
-        setHelpOpen(false);
-        return;
-      }
-      if (pendingConfirm) {
-        setPendingConfirm(null);
-        return;
-      }
       setSearchOpen(false);
       setContextMenu(null);
       setFilterPopover(null);
@@ -907,6 +901,7 @@ export default function App() {
       />
       <ConfirmDialog
         open={pendingConfirm !== null}
+        fallbackFocus={pendingConfirm?.fallbackFocus}
         onCancel={() => setPendingConfirm(null)}
         onConfirm={() => {
           pendingConfirm?.action();
@@ -923,6 +918,7 @@ export default function App() {
         csvFormulaGuard={sheet.meta.csvFormulaGuard}
         omitEmptyCells={sheet.meta.omitEmptyCells}
         theme={settings.theme}
+        locale={settings.locale}
         useHeaderRow={settings.useHeaderRow}
         onEncodingChange={(encoding) => sheet.setMeta({ encoding, dirty: true })}
         onNewlineChange={(newline) => sheet.setMeta({ newline, dirty: true })}
@@ -931,6 +927,10 @@ export default function App() {
         onCsvFormulaGuardChange={(value) => sheet.setMeta({ csvFormulaGuard: value, dirty: true })}
         onOmitEmptyCellsChange={(value) => sheet.setMeta({ omitEmptyCells: value, dirty: true })}
         onThemeChange={(theme) => updateSettings({ theme })}
+        onLocaleChange={(locale) => {
+          setLocale(locale);
+          updateSettings({ locale });
+        }}
         onUseHeaderRowChange={(useHeaderRow) => updateSettings({ useHeaderRow })}
         onClose={() => setSettingsOpen(false)}
       />
